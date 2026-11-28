@@ -17,6 +17,12 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 
 import muscriptor.accelerator
+from muscriptor.acoustic_tie_retry import (
+    AcousticTieRetry,
+    DecodedChunk,
+    PitchedNote,
+    Tie,
+)
 from muscriptor.events import (
     ChunkBoundary,
     NoteEndEvent,
@@ -343,6 +349,8 @@ class TranscriptionModel:
         no_eos_is_ok: bool = True,
         beam_size: int = 1,
         prelude_forcing: bool = True,
+        *,
+        acoustic_tie_retry: bool = False,
     ) -> Iterator[NoteStartEvent | NoteEndEvent | ProgressEvent]:
         """Transcribe audio into a stream of note events.
 
@@ -376,6 +384,8 @@ class TranscriptionModel:
         ``completed == 0``, then one as each chunk finishes. Consumers that
         only care about notes can ignore them.
         """
+        if acoustic_tie_retry and not prelude_forcing:
+            raise ValueError("acoustic_tie_retry requires prelude_forcing")
         batch_size = self._resolve_batch_size(batch_size, prelude_forcing)
 
         # Exact names only here — the CLI resolves abbreviations before
@@ -432,8 +442,22 @@ class TranscriptionModel:
         # timing baseline (t0) for the first chunk, before any tokens are gen'd.
         yield ProgressEvent(completed=0, total=num_chunks)
 
-        yield from decode_model_tokens(
-            self._generate_token_stream(
+        if acoustic_tie_retry:
+            tokens = self._generate_acoustic_token_stream(
+                wav,
+                all_conditions,
+                seek_times,
+                instrument_group,
+                max_gen_len,
+                use_sampling,
+                temperature,
+                cfg_coef,
+                no_eos_is_ok,
+                beam_size,
+                forbidden_tokens,
+            )
+        else:
+            tokens = self._generate_token_stream(
                 all_conditions,
                 seek_times,
                 batch_size,
@@ -445,7 +469,9 @@ class TranscriptionModel:
                 prelude_forcing,
                 beam_size,
                 forbidden_tokens,
-            ),
+            )
+        yield from decode_model_tokens(
+            tokens,
             self._tokenizer._vocab,
             self._instrument_for_program,
             frame_rate=self._tokenizer.frame_rate,
@@ -461,6 +487,157 @@ class TranscriptionModel:
             f"({total_duration:.1f}s audio)",
             file=sys.stderr,
         )
+
+    def _generate_acoustic_token_stream(
+        self,
+        wav: torch.Tensor,
+        conditions: list[ConditioningAttributes],
+        seek_times: list[float],
+        instrument_group: str | None,
+        max_gen_len: int,
+        use_sampling: bool,
+        temperature: float,
+        cfg_coef: float,
+        no_eos_is_ok: bool,
+        beam_size: int,
+        forbidden_tokens: torch.Tensor | None,
+    ) -> Iterator[int | ChunkBoundary | ProgressEvent]:
+        vocab = self._tokenizer._vocab
+        frame_rate = self._tokenizer.frame_rate
+        eos_id = self._tokenizer.eos_id
+        duration = wav.shape[-1] / _SAMPLE_RATE
+        chunk_samples = int(_SEGMENT_DURATION * _SAMPLE_RATE)
+        tracker = OpenNoteTracker(vocab, frame_rate)
+        repair = AcousticTieRetry(
+            wav.detach().float().cpu().numpy()[0], _SAMPLE_RATE, _SEGMENT_DURATION
+        )
+
+        def decode(
+            chunk_conditions: list[ConditioningAttributes],
+            boundaries: list[ChunkBoundary],
+            prompt: torch.Tensor | None = None,
+        ) -> list[DecodedChunk]:
+            chunks = [DecodedChunk([], [], False) for _ in boundaries]
+            for step in self._model.generate(
+                prompt=prompt,
+                conditions=chunk_conditions,
+                max_gen_len=max_gen_len,
+                use_sampling=use_sampling,
+                temp=temperature,
+                top_k=0,
+                top_p=0.0,
+                cfg_coef=cfg_coef,
+                early_stop_on_token=eos_id,
+                beam_size=beam_size,
+                forbidden_tokens=forbidden_tokens,
+            ):
+                for chunk, token in zip(chunks, step.tolist(), strict=True):
+                    if not chunk.ended:
+                        if token == eos_id:
+                            chunk.ended = True
+                        else:
+                            chunk.tokens.append(token)
+            for chunk, boundary in zip(chunks, boundaries, strict=True):
+                events = decode_model_tokens(
+                    iter([boundary, *chunk.tokens]),
+                    vocab,
+                    self._instrument_for_program,
+                    frame_rate=frame_rate,
+                )
+                end = min(duration, boundary.seek_time + _SEGMENT_DURATION)
+                chunk.notes = [
+                    PitchedNote(
+                        event.start_event.start_time,
+                        event.end_time,
+                        event.start_event.pitch,
+                        event.start_event.instrument,
+                    )
+                    for event in events
+                    if isinstance(event, NoteEndEvent)
+                    and event.start_event.instrument != "drums"
+                    and boundary.seek_time <= event.start_event.start_time < end
+                ]
+            return chunks
+
+        def witness_batch(origins: list[float]) -> list[DecodedChunk]:
+            witness_conditions = []
+            for origin in origins:
+                first = round(origin * _SAMPLE_RATE)
+                last = first + chunk_samples
+                left = max(0, -first)
+                chunk = wav[:, max(0, first) : max(0, last)]
+                chunk = F.pad(chunk, (left, chunk_samples - left - chunk.shape[-1]))
+                witness_conditions.extend(
+                    self._build_conditions(chunk, instrument_group)
+                )
+            return decode(
+                witness_conditions, [ChunkBoundary(origin, None) for origin in origins]
+            )
+
+        def decode_witnesses(origins: list[float]) -> list[DecodedChunk]:
+            try:
+                return witness_batch(origins)
+            except torch.OutOfMemoryError:
+                if len(origins) == 1:
+                    raise
+            if self._device.type == "cuda":
+                torch.cuda.empty_cache()
+            return [witness_batch([origin])[0] for origin in origins]
+
+        def tie_prompt(keys: list[tuple[int, int]]) -> torch.Tensor:
+            return torch.tensor(
+                [self._tokenizer.tie_section_token_ids(keys)],
+                device=self._device,
+                dtype=torch.long,
+            )
+
+        total = len(seek_times)
+        for index, start in enumerate(seek_times):
+            stop = seek_times[index + 1] if index + 1 < total else None
+            boundary = ChunkBoundary(start, stop)
+            tracker.feed(boundary)
+            incoming = sorted(tracker.open_keys())
+            held = tuple(
+                sorted(
+                    (self._instrument_for_program(program), pitch)
+                    for program, pitch in incoming
+                )
+            )
+            chunk_conditions = conditions[index : index + 1]
+            initial = decode(
+                chunk_conditions, [boundary], tie_prompt(incoming) if index else None
+            )[0]
+
+            def decode_retry(ties: tuple[Tie, ...] | None) -> DecodedChunk:
+                prompt = None
+                if ties is not None:
+                    keys = [
+                        (self._program_for_instrument(instrument), pitch)
+                        for instrument, pitch in ties
+                    ]
+                    prompt = tie_prompt(keys)
+                return decode(chunk_conditions, [boundary], prompt)[0]
+
+            selected = repair.select(
+                start,
+                min(duration, start + _SEGMENT_DURATION),
+                held,
+                initial,
+                decode_witnesses,
+                decode_retry,
+            )
+            if not selected.ended:
+                message = f"chunk {index} (seek={start:.1f}s) did not emit EOS within {max_gen_len} tokens"
+                if not no_eos_is_ok:
+                    raise RuntimeError(
+                        message + " (this is only raised under --strict-eos)"
+                    )
+                warnings.warn(message, RuntimeWarning, stacklevel=2)
+            yield boundary
+            for token in selected.tokens:
+                tracker.feed(token)
+                yield token
+            yield ProgressEvent(completed=index + 1, total=total)
 
     def _resolve_batch_size(self, batch_size: int | None, prelude_forcing: bool) -> int:
         """Default the batch size, favouring transcription quality.
@@ -631,6 +808,8 @@ class TranscriptionModel:
         prelude_forcing: bool = True,
         detect_tempo: TempoDetection = "best-effort",
         export: ExportOptions | None = None,
+        *,
+        acoustic_tie_retry: bool = False,
     ) -> tuple[bytes, BeatGrid | None]:
         """Same as :meth:`transcribe`, but as a MIDI file plus the grid it used.
 
@@ -658,6 +837,7 @@ class TranscriptionModel:
                 no_eos_is_ok=no_eos_is_ok,
                 beam_size=beam_size,
                 prelude_forcing=prelude_forcing,
+                **({"acoustic_tie_retry": True} if acoustic_tie_retry else {}),
             )
         )
         onsets = [ev.start_time for ev in events if isinstance(ev, NoteStartEvent)]

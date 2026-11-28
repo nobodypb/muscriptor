@@ -193,6 +193,13 @@ def transcribe(
             ),
         ),
     ] = True,
+    acoustic_tie_retry: Annotated[
+        bool,
+        typer.Option(
+            "--acoustic-tie-retry",
+            help="Experimentally retry acoustically unsupported loops before forwarding note ties.",
+        ),
+    ] = False,
     auralize: Annotated[
         Path | None,
         typer.Option(
@@ -372,6 +379,10 @@ def transcribe(
         typer.echo(f"Error: file not found: {audio_file}", err=True)
         raise typer.Exit(1)
 
+    if acoustic_tie_retry and not prelude_forcing:
+        typer.echo("Error: --acoustic-tie-retry requires --prelude-forcing", err=True)
+        raise typer.Exit(1)
+
     if prelude_forcing and batch_size is not None and batch_size != 1:
         typer.echo(
             f"Error: --batch-size {batch_size} requires --no-prelude-forcing: "
@@ -455,6 +466,8 @@ def transcribe(
         beam_size=beam_size,
         prelude_forcing=prelude_forcing,
     )
+    if acoustic_tie_retry:
+        kwargs["acoustic_tie_retry"] = True
 
     if format == OutputFormat.sheets:
         midi_bytes, beat_grid = _transcribe(model, kwargs, detect_tempo, export)
