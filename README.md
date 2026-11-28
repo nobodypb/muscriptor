@@ -80,6 +80,23 @@ uvx muscriptor transcribe path/to/audio_file.wav
 
 See `--help` for all the options.
 
+### Experimental acoustic tie retry
+
+```bash
+muscriptor transcribe audio.wav --acoustic-tie-retry -o repaired.mid
+```
+
+With teacher-forced ties and batch size 1, this opt-in mode checks regular
+repetitions for acoustic support. It retries suspicious windows and uses
+independently decoded, shifted windows to check whether a revised tie prompt
+recovers onsets. Only the selected output supplies ties for the next window.
+The Python transcription methods also accept `acoustic_tie_retry=True`.
+
+This buffers a window before emitting its events. The extra decodes are
+selective, and the runtime and transcription quality depend on the recording.
+See [issue #139](https://github.com/muscriptor/muscriptor/issues/139) for the
+original long-loop reproducer and the local evaluation.
+
 ### Tempo and quantization
 
 The beats, time signature and bar lines are detected from the audio and written into the MIDI.
