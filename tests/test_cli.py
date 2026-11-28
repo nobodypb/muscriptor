@@ -187,6 +187,26 @@ def test_batching_allowed_with_prelude_forcing_disabled(patched_model, fake_audi
     assert _FakeModel.last_kwargs["prelude_forcing"] is False
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_acoustic_tie_retry_is_opt_in(patched_model, fake_audio, enabled):
+    args = ["transcribe", str(fake_audio), "-f", "json", "-o", "-"]
+    if enabled:
+        args.append("--acoustic-tie-retry")
+    result = CliRunner().invoke(main_mod.app, args)
+    assert result.exit_code == 0, result.stderr
+    assert _FakeModel.last_kwargs.get("acoustic_tie_retry", False) is enabled
+
+
+def test_acoustic_tie_retry_requires_teacher_forced_ties(patched_model, fake_audio):
+    result = CliRunner().invoke(
+        main_mod.app,
+        ["transcribe", str(fake_audio), "--acoustic-tie-retry", "--no-prelude-forcing"],
+    )
+    assert result.exit_code == 1
+    assert "--acoustic-tie-retry requires --prelude-forcing" in result.stderr
+    assert _FakeModel.last_kwargs is None
+
+
 def test_instruments_passed_to_model(patched_model, fake_audio):
     runner = CliRunner()
     result = runner.invoke(
